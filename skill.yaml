@@ -1,0 +1,5 @@
+name: youbute-seek
+title: "Youbute Seek: high signal YouTube engineering picks"
+description: "Search YouTube for high signal-to-noise deep engineering talks and walkthroughs that match the user's taste in agile and requirements engineering, software design and complexity, and hardcore AI coding and agent engineering, then score each candidate on first-principles depth, transferability, signal-to-noise and track fit and keep only those scoring 15 or more out of 20. Use when the user asks to find, screen or recommend YouTube videos to watch, dub or archive, gives a topic or a list of candidate video links, or asks for the next videos in one of the three tracks."
+category: "Work and knowledge"
+include_in_prompt: false
