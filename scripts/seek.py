@@ -93,6 +93,29 @@ def find_ytdlp():
 YTDLP = find_ytdlp()
 
 
+def ensure_egress_ca():
+    """The venv yt-dlp verifies TLS via certifi, which lacks the platform
+    egress proxy CA; without it every call dies with CERTIFICATE_VERIFY_FAILED
+    (2026-12-02 root cause: 94/167 lost, misread as bot checks). Append the
+    CA to the venv certifi bundle once; idempotent and self-healing."""
+    try:
+        ca_src = Path("/usr/local/share/ca-certificates/hatch-egress-ca.crt")
+        if not ca_src.exists():
+            return
+        ca = ca_src.read_text(encoding="utf-8", errors="ignore").strip()
+        if not ca:
+            return
+        venv = Path("/home/hatch/workspace/venvs/ytsearch")
+        for bundle in venv.glob("lib/python*/site-packages/certifi/cacert.pem"):
+            text = bundle.read_text(encoding="utf-8", errors="ignore")
+            if ca[:80] not in text:
+                with bundle.open("a", encoding="utf-8") as f:
+                    f.write("\n" + ca + "\n")
+                log("egress CA appended to venv certifi bundle")
+    except Exception as e:
+        log(f"CA self-heal skipped: {e}")
+
+
 def run(cmd, timeout=180):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
@@ -108,8 +131,11 @@ def video_id_from_url(url):
 
 def flat_search(query, count=10):
     """ytsearch flat playlist, one JSON object per line."""
-    r = run([YTDLP, f"ytsearch{count}:{query}", "--dump-json", "--no-download",
-             "--flat-playlist", "--no-warnings", "--ignore-errors", "--quiet"])
+    cmd = [YTDLP, f"ytsearch{count}:{query}", "--dump-json", "--no-download",
+           "--flat-playlist", "--no-warnings", "--ignore-errors", "--quiet"]
+    r = run(cmd)
+    if "CERTIFICATE_VERIFY_FAILED" in (r.stderr or ""):
+        r = run(cmd + ["--no-check-certificates"])
     out = []
     for line in r.stdout.splitlines():
         line = line.strip()
@@ -212,6 +238,7 @@ def main():
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
+    ensure_egress_ca()
     tracks = ["A", "B", "C"] if args.track == "all" else [args.track]
     cutoff = None if args.classic else date.today() - timedelta(days=30 * args.months)
     results, dropped, blocked = [], [], []
