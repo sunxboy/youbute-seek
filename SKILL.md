@@ -66,6 +66,58 @@ Score each surviving candidate on four dimensions, 1 to 5 each, 20 in total. Kee
 - List the videos that were screened out only briefly, one line each with the reason, so the user can see the filter worked and can rescue one if they disagree.
 - End by asking the user to confirm whether the taste is right, and record what they correct. A correction to a track, an anchor person, a hard filter, or a score threshold belongs in the skill, not only in that one reply.
 
+## Pipeline handoff / Task Manifest 契约
+
+Seek is the head of a chain (seek → archive → dub → publish → D1 status), and the chain only stays idempotent if every step hands over the same record keyed by the same id. For every video that survives scoring (≥15/20), emit one manifest record alongside the human-readable output. `video_id` is the global primary key across seek output, the Drive archive, the dub package and the Cloudflare D1 pool (`dubbing_videos`); never invent a second id for the same video, and never key anything by title.
+
+```json
+{
+  "video_id": "dQw4w9WgXcQ",
+  "youtube_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+  "title": "Original English title",
+  "title_zh": "中文意译标题",
+  "channel": "Channel name",
+  "duration_s": 3720,
+  "track": "C",
+  "score": 17,
+  "subscores": {"depth": 5, "transferability": 4, "signal_to_noise": 4, "track_fit": 4},
+  "language": "en",
+  "state": "candidate",
+  "needs_split": true,
+  "chapters": [{"title": "Intro", "start_time": 0, "end_time": 420}],
+  "tags": ["software design", "complexity"],
+  "skill_versions": {"youbute-seek": "1.2.0"}
+}
+```
+
+- `scripts/seek.py` already emits most of these fields (`youtube_url`, `language` when enrich provides it, `chapters` as title + `start_time` objects, `tags`, `needs_split`, `state: "candidate"`, a `skill_versions` snapshot, and null `score`/`subscores` placeholders). The agent fills `title_zh`, `score` and the four subscores after scoring; a record with a null score is unscored, not zero.
+- `chapters` and `tags` pass through verbatim from yt-dlp metadata, all of them (no truncation — later chapter boundaries are downstream split points). When the metadata has none, they are explicit empty lists (`[]`), never invented from the title or description, so downstream can tell "video has no chapters/tags" from "field was dropped in handoff". The top-level payload carries the same `skill_versions` snapshot as each record; a caller that knows sibling skill versions may merge them in, but seek never guesses versions it does not own.
+- `state` in the manifest mirrors the D1 pool's `dub_status` once the video is in the pool (`pending`, `processing`, `dubbed`, `published`, `failed`, `skipped`). Before ingest it is `candidate`. The queue order in D1 is `priority DESC, hot_score DESC`; seek scores inform priority, they do not replace the queue.
+- Videos longer than 40 minutes (`duration_s > 2400`) get `needs_split: true`. Recommend splitting them into 15–25 minute parts along `chapters` boundaries (never mid-sentence, never mid-chapter when a chapter boundary is close), and note the suggested split points in the handoff so archive and dubbing cut at the same places.
+
+Chain rules when the user explicitly asks for chained execution (seek → archive → dub → publish):
+
+- Before taking the Top N, check each candidate's D1 status first (through the dubbing-queue / youtube-cloudflare skills). Skip anything already `dubbed` or `published`; skip `processing` while its lease is still valid, because another run owns it. Heat or seek score never overrides an existing status, and never re-queue a video the user has already dubbed.
+- When processing actually starts, claim the video by setting its D1 status to `processing` (again through dubbing-queue / youtube-cloudflare) before downloading or dubbing. The claim is the concurrency guard: if the claim fails or the status changed under you, stop that video instead of racing the other run.
+- On publish success, write back `published` plus the `publish_url` to D1 immediately, before any Drive sync. Publishing is the irreversible step, so its record must land first. If the Drive sync afterwards fails, retry only the sync; never re-publish to "fix" a sync failure, or the same video goes out twice.
+- On failure, record `failed` with the reason through the same route instead of leaving the video stuck in `processing`, so the next run can see what happened and decide on a retry.
+
+Seek itself does not write to D1. A plain find/screen/recommend request ends at the scored list plus manifest records. Only touch D1 status (claim, publish write-back, failure record) when the user explicitly asks for chained execution, and do it through the dubbing-queue / youtube-cloudflare skills that own the pool, not with ad hoc SQL from this skill.
+
+## Evolution log / 7 天反馈回路
+
+Scoring taste must be calibrated against outcomes, not only against the rubric. Whenever a pick's fate is known — the user picks it, the dub finishes, it is published, and again ~7 days after publishing when analytics exist — append one retro entry keyed by the same `video_id`:
+
+```bash
+python3 scripts/seek.py evolution-log --video-id <id> --outcome picked|dubbed|published \
+    --note "7d: 1.2k plays, completion ok, comments ask for part 2" \
+    --days-since-publish 7 --metrics-json '{"plays_7d": 1200}'
+```
+
+Entries append to `runs/evolution_log.jsonl` (override with `--log`), one JSON object per line: `ts`, `video_id`, `outcome`, `analytics_note`, `days_since_publish`, optional `metrics`, and the `skill_versions` snapshot. The append validates the id/outcome and refuses malformed entries rather than polluting the log. Before a new seek round, skim the log: if high-scored picks repeatedly underperform (or a track/anchor overperforms), say so and propose the rubric/taste adjustment instead of silently re-scoring the same way. The log is feedback data, not a status store — D1 remains the source of truth for dub/publish state.
+
 ## Available connectors
 
-- No connector is required. Retrieval uses yt-dlp through `scripts/seek.py`. Archiving a chosen video to Google Drive uses the youtube-to-gdrive-archive skill, and dubbing a chosen video uses the en-video-dub-toutiao skill. Keep those steps separate and do not start them until the user picks a video.
+- No connector is required for retrieval; it uses yt-dlp through `scripts/seek.py`.
+- The Cloudflare D1 topic pool (`dubbing_videos`, queue `priority DESC, hot_score DESC`) is owned by the youtube-cloudflare and dubbing-queue skills. Seek reads candidate status from there only as part of an explicitly requested chain (see the manifest contract above) and never writes D1 directly.
+- Archiving a chosen video to Google Drive uses the youtube-to-gdrive-archive skill, and dubbing/publishing a chosen video uses the en-video-dub-toutiao skill. Keep those steps separate and do not start them until the user picks a video or asks for the chain.

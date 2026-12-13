@@ -12,10 +12,28 @@ Usage:
   python3 scripts/seek.py --track C --query "context engineering coding agents"
   python3 scripts/seek.py --urls <url> [<url> ...]
   python3 scripts/seek.py --track all --months 12 --per-track 3 --out runs/candidates.json
+  python3 scripts/seek.py evolution-log --video-id <id> --outcome published \
+      --note "7d: 1.2k plays, completion ok" [--days-since-publish 7]
+
+The evolution-log subcommand appends one retro outcome entry to a JSONL
+(default runs/evolution_log.jsonl) for the 7-day feedback loop: what was
+picked / dubbed / published and how it performed, so future scoring can
+be calibrated against outcomes instead of taste alone.
 
 Hard filters applied here:
   duration: A/B 900-4500s, C 600-9000s (C 480-600s kept as borderline, flagged)
+  URL mode: only the absolute bounds apply, 360-9000s (>4500s kept, flagged;
+  the 150 min Track C cap is the ceiling, not the 75 min A/B cap)
   always excluded: < 360s, Shorts, live / upcoming with no duration
+
+Output records are manifest-friendly (see SKILL.md "Pipeline handoff /
+Task Manifest"): video_id is the global key, and each record carries
+youtube_url, language, chapters with start_time, tags, needs_split,
+state="candidate" and a skill_versions snapshot. Chapters/tags pass
+through exactly as yt-dlp metadata provides them; when absent they are
+explicit empty lists, never invented. score/subscores are null
+placeholders: this script never scores, the agent fills them after
+reading the evidence.
   date: upload within --months unless --classic or --urls
   bot check / 429 on enrich: the video is reported as blocked, not scored.
 """
@@ -25,8 +43,24 @@ import math
 import re
 import subprocess
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+
+SKILL_NAME = "youbute-seek"
+SKILL_VERSION = "1.2.0"
+
+
+def skill_versions_snapshot(extra=None):
+    """Version snapshot stamped into every emitted manifest record and
+    payload, so a downstream stage (or a later retro) can tell exactly
+    which skill versions produced a candidate. `extra` lets a caller
+    that already knows sibling skill versions merge them in; this
+    script never guesses versions it does not own."""
+    snap = {SKILL_NAME: SKILL_VERSION}
+    if extra:
+        snap.update(extra)
+    return snap
+
 
 BASE = Path(__file__).resolve().parent.parent
 YTDLP_CANDIDATES = [
@@ -206,27 +240,150 @@ def pre_rank(track, item):
     return (100 if anchor else 0) + 10 * math.log10(views + 1)
 
 
-def clean(item, track, reason=""):
+# > 40 min: downstream dubbing should split into 15-25 min parts
+# (see SKILL.md manifest contract), so flag it at retrieval time.
+NEEDS_SPLIT_S = 2400
+
+
+def clean(item, track, reason="", skill_versions=None):
     desc = (item.get("description") or "")[:1500]
+    # Chapters/tags pass through verbatim from yt-dlp metadata (all of
+    # them: truncating chapters would drop later split points). Absent
+    # or null metadata becomes an explicit empty list, never invented
+    # titles/tags guessed from the description.
     chapters = item.get("chapters") or []
+    if not isinstance(chapters, list):
+        chapters = []
+    raw_tags = item.get("tags")
+    tags = [t for t in raw_tags if isinstance(t, str)] \
+        if isinstance(raw_tags, list) else []
+    duration = item.get("duration")
+    url = f"https://www.youtube.com/watch?v={item.get('id')}"
+    chapter_objs = []
+    for c in chapters:
+        if not isinstance(c, dict):
+            continue
+        entry = {"title": c.get("title"), "start_time": c.get("start_time")}
+        if c.get("end_time") is not None:
+            entry["end_time"] = c.get("end_time")
+        chapter_objs.append(entry)
     return {
         "video_id": item.get("id"),
-        "url": f"https://www.youtube.com/watch?v={item.get('id')}",
+        "url": url,
+        # Manifest field name; "url" kept for existing readers.
+        "youtube_url": url,
         "title": item.get("title"),
         "channel": item.get("channel") or item.get("uploader"),
-        "duration_s": item.get("duration"),
+        "duration_s": duration,
         "upload_date": item.get("upload_date"),
         "view_count": item.get("view_count"),
         "like_count": item.get("like_count"),
         "comment_count": item.get("comment_count"),
         "track": track,
+        # Language of the video when enrich provides it (yt-dlp "language");
+        # None when unknown. Never guess it from the search query.
+        "language": item.get("language"),
         "description": desc,
-        "chapters": [c.get("title") for c in chapters][:20],
+        "chapters": chapter_objs,
+        # Legacy plain-title list for readers written before the manifest.
+        "chapter_titles": [c["title"] for c in chapter_objs],
+        # yt-dlp tags verbatim; [] when metadata has none (explicit
+        # empty, so downstream can tell "no tags" from "field dropped").
+        "tags": tags,
+        "skill_versions": skill_versions_snapshot(skill_versions),
+        "needs_split": bool(duration and duration > NEEDS_SPLIT_S),
+        # Manifest state before scoring/selection; the agent advances it
+        # (selected -> processing -> dubbed -> published) downstream.
+        "state": "candidate",
+        # Placeholders only: this script never scores. The agent fills
+        # score (total /20) and the four subscores after reading the
+        # description, chapters and transcript excerpt; keep only >= 15.
+        "score": None,
+        "subscores": {"depth": None, "transferability": None,
+                      "signal_to_noise": None, "track_fit": None},
         "hard_filter_note": reason,
     }
 
 
-def main():
+EVOLUTION_OUTCOMES = ("picked", "dubbed", "published")
+DEFAULT_EVOLUTION_LOG = BASE / "runs" / "evolution_log.jsonl"
+_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+
+def append_evolution_log(log_path, video_id, outcome, analytics_note="",
+                         days_since_publish=None, metrics=None, ts=None):
+    """Append one retro outcome entry to a JSONL evolution log.
+
+    Used for the 7-day feedback loop: after a pick is dubbed/published,
+    record what happened (plays, completion, comments) against the same
+    video_id the manifest used, so scoring taste can be calibrated on
+    outcomes. Append-only; one JSON object per line. Returns the entry.
+    Raises ValueError on a malformed video_id/outcome/metrics so a typo
+    never silently pollutes the log."""
+    if not isinstance(video_id, str) or not _VIDEO_ID_RE.match(video_id):
+        raise ValueError(f"video_id must be an 11-char YouTube id, got {video_id!r}")
+    if outcome not in EVOLUTION_OUTCOMES:
+        raise ValueError(
+            f"outcome must be one of {EVOLUTION_OUTCOMES}, got {outcome!r}")
+    if metrics is not None and not isinstance(metrics, dict):
+        raise ValueError("metrics must be an object/dict or None")
+    entry = {
+        "ts": ts or datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "video_id": video_id,
+        "outcome": outcome,
+        "analytics_note": analytics_note or "",
+        "days_since_publish": days_since_publish,
+        "metrics": metrics,
+        "skill_versions": skill_versions_snapshot(),
+    }
+    path = Path(log_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    return entry
+
+
+def read_evolution_log(log_path):
+    """Read all entries from an evolution-log JSONL ([] if absent)."""
+    path = Path(log_path)
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in
+            path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def build_payload(results, dropped, blocked, tracks, months, classic):
+    return {"results": results, "dropped": dropped, "blocked": blocked,
+            "tracks": tracks, "months": months, "classic": classic,
+            "skill_versions": skill_versions_snapshot()}
+
+
+def evolution_log_main(argv):
+    ap = argparse.ArgumentParser(prog="seek.py evolution-log")
+    ap.add_argument("--log", default=str(DEFAULT_EVOLUTION_LOG))
+    ap.add_argument("--video-id", required=True)
+    ap.add_argument("--outcome", required=True, choices=EVOLUTION_OUTCOMES)
+    ap.add_argument("--note", default="")
+    ap.add_argument("--days-since-publish", type=int, default=None)
+    ap.add_argument("--metrics-json", default=None,
+                    help='optional JSON object, e.g. \'{"plays_7d": 1200}\'')
+    args = ap.parse_args(argv)
+    metrics = json.loads(args.metrics_json) if args.metrics_json else None
+    try:
+        entry = append_evolution_log(
+            args.log, args.video_id, args.outcome, args.note,
+            days_since_publish=args.days_since_publish, metrics=metrics)
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps(entry, ensure_ascii=False))
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "evolution-log":
+        return evolution_log_main(argv[1:])
     ap = argparse.ArgumentParser()
     ap.add_argument("--track", default="all", choices=["A", "B", "C", "all"])
     ap.add_argument("--months", type=int, default=12)
@@ -236,7 +393,7 @@ def main():
     ap.add_argument("--urls", nargs="*", default=[])
     ap.add_argument("--cookies", default=None)
     ap.add_argument("--out", default=None)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     ensure_egress_ca()
     tracks = ["A", "B", "C"] if args.track == "all" else [args.track]
@@ -265,11 +422,17 @@ def main():
                                 "reason": f"too short: {dur}s (< 6 min, Shorts/fragment)"})
                 continue
             note = ""
-            if dur > 4500:
+            # Ceiling is the Track C cap (150 min), not the A/B 75 min cap:
+            # long anchor interviews the user explicitly named must survive
+            # URL mode. >75 min is kept and flagged instead of dropped.
+            if dur > 9000:
                 dropped.append({"video_id": vid, "title": meta.get("title"),
-                                "reason": f"too long: {dur}s (> 75 min)"})
+                                "reason": f"too long: {dur}s (> 150 min)"})
                 continue
-            if dur < 600:
+            if dur > 4500:
+                note = (f"long: {dur}s (> 75 min, within the 150 min cap; "
+                        f"needs_split if dubbed)")
+            elif dur < 600:
                 note = f"borderline short: {dur}s"
             ok = True
             # URL mode: the user named these videos explicitly, so no date
@@ -371,8 +534,8 @@ def main():
                             kept += 1
             log(f"[{track}] kept {kept}")
 
-    payload = {"results": results, "dropped": dropped, "blocked": blocked,
-               "tracks": tracks, "months": args.months, "classic": args.classic}
+    payload = build_payload(results, dropped, blocked, tracks,
+                            args.months, args.classic)
     if args.out:
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -383,4 +546,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main() or 0)
