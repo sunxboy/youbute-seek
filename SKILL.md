@@ -86,14 +86,14 @@ Seek is the head of a chain (seek → archive → dub → publish → D1 status)
   "needs_split": true,
   "chapters": [{"title": "Intro", "start_time": 0, "end_time": 420}],
   "tags": ["software design", "complexity"],
-  "skill_versions": {"youbute-seek": "1.2.0"}
+  "skill_versions": {"youbute-seek": "1.2.1"}
 }
 ```
 
 - `scripts/seek.py` already emits most of these fields (`youtube_url`, `language` when enrich provides it, `chapters` as title + `start_time` objects, `tags`, `needs_split`, `state: "candidate"`, a `skill_versions` snapshot, and null `score`/`subscores` placeholders). The agent fills `title_zh`, `score` and the four subscores after scoring; a record with a null score is unscored, not zero.
-- `chapters` and `tags` pass through verbatim from yt-dlp metadata, all of them (no truncation — later chapter boundaries are downstream split points). When the metadata has none, they are explicit empty lists (`[]`), never invented from the title or description, so downstream can tell "video has no chapters/tags" from "field was dropped in handoff". The top-level payload carries the same `skill_versions` snapshot as each record; a caller that knows sibling skill versions may merge them in, but seek never guesses versions it does not own.
+- `chapters` and `tags` pass through verbatim from yt-dlp metadata, all of them (no truncation — chapters are structural metadata passed through whole; they are not episode/collection split points). When the metadata has none, they are explicit empty lists (`[]`), never invented from the title or description, so downstream can tell "video has no chapters/tags" from "field was dropped in handoff". The top-level payload carries the same `skill_versions` snapshot as each record; a caller that knows sibling skill versions may merge them in, but seek never guesses versions it does not own.
 - `state` in the manifest mirrors the D1 pool's `dub_status` once the video is in the pool (`pending`, `processing`, `dubbed`, `published`, `failed`, `skipped`). Before ingest it is `candidate`. The queue order in D1 is `priority DESC, hot_score DESC`; seek scores inform priority, they do not replace the queue.
-- Videos longer than 40 minutes (`duration_s > 2400`) get `needs_split: true`. Recommend splitting them into 15–25 minute parts along `chapters` boundaries (never mid-sentence, never mid-chapter when a chapter boundary is close), and note the suggested split points in the handoff so archive and dubbing cut at the same places.
+- `needs_split` is a legacy informational flag only (`duration_s > 2400`): it does **not** recommend or trigger any episode/collection split, and downstream must not act on it as one. Splitting is archive-only storage (youtube-to-gdrive-archive: >500MB by the 450MB safety target, `_part01…`, same rule for `Youtube/RAW/` and `Youtube/PUSH/`); dubbing/publishing always uses the whole local file, however long the video is. Do not note suggested episode split points in the handoff.
 
 Chain rules when the user explicitly asks for chained execution (seek → archive → dub → publish):
 

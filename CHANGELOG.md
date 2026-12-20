@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.1 — 2026-12-20（分集/合集旧表述清理）
+
+纯文档/措辞同步，检索与打分行为不变：
+
+- 删除「>40 分钟建议按 chapters 切 15–25 分钟分集、归档与配音在同一切点切」的旧指引（SKILL.md manifest 契约、README）：拆分只是归档存储手段（youtube-to-gdrive-archive 的 >500MB/450MB 安全目标/`_part01…` 规则，RAW 与 PUSH 同口径），下游配音/发布一律用完整本地文件，不按时长或 chapters 生成分集/合集。
+- `needs_split` 字段保留兼容既有 manifest 读者，但明确降为遗留时长标记（>2400s 为 true），不触发任何拆分动作；chapters 原样透传、不截断，只作结构元信息，不作分集切点。
+- skill.yaml / seek.py `SKILL_VERSION` / SKILL.md 示例版本快照升 1.2.1，脚本注释与 hard_filter_note 措辞同步；测试版本断言同步。历史版本条目保留原文。
+
 ## 1.2.0 — 2026-12-13
 
 对齐 Gemini 2026-12-13 建议（英文视频中文化配音流水线完善）：manifest 透传

@@ -47,7 +47,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 SKILL_NAME = "youbute-seek"
-SKILL_VERSION = "1.2.0"
+SKILL_VERSION = "1.2.1"
 
 
 def skill_versions_snapshot(extra=None):
@@ -240,15 +240,17 @@ def pre_rank(track, item):
     return (100 if anchor else 0) + 10 * math.log10(views + 1)
 
 
-# > 40 min: downstream dubbing should split into 15-25 min parts
-# (see SKILL.md manifest contract), so flag it at retrieval time.
+# > 40 min: legacy informational duration flag only (needs_split).
+# It triggers no episode/collection split: splitting is archive-only
+# storage and downstream uses the whole local file (see SKILL.md).
 NEEDS_SPLIT_S = 2400
 
 
 def clean(item, track, reason="", skill_versions=None):
     desc = (item.get("description") or "")[:1500]
     # Chapters/tags pass through verbatim from yt-dlp metadata (all of
-    # them: truncating chapters would drop later split points). Absent
+    # them, untruncated; chapters are structural metadata, not episode
+    # split points). Absent
     # or null metadata becomes an explicit empty list, never invented
     # titles/tags guessed from the description.
     chapters = item.get("chapters") or []
@@ -431,7 +433,7 @@ def main(argv=None):
                 continue
             if dur > 4500:
                 note = (f"long: {dur}s (> 75 min, within the 150 min cap; "
-                        f"needs_split if dubbed)")
+                        f"legacy needs_split flag only)")
             elif dur < 600:
                 note = f"borderline short: {dur}s"
             ok = True

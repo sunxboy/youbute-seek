@@ -43,7 +43,7 @@ python3 scripts/seek.py --urls https://www.youtube.com/watch?v=XXXX https://www.
 
 脚本只做检索、去重、硬过滤和元数据富化，输出 `candidates.json`；四维打分由 Muse 读描述、章节和字幕摘要后人工打分，≥15 分才推荐。
 
-输出记录同时是链式流水线（seek → archive → dub → publish → D1）的 manifest：以 `video_id` 为全局主键，含 `youtube_url`、`language`、`chapters`（含 `start_time` 的对象列表，另保留 `chapter_titles` 纯标题列表）、`needs_split`（>40 分钟为 true，建议按章节切 15–25 分钟分集）、`state: "candidate"`、`tags` 与 `chapters` 原样透传 yt-dlp 元数据（无则显式 `[]`，不编造、不截断）、`skill_versions` 版本快照，`score`/`subscores` 为 null 占位由打分后填入。契约与幂等规则（查 D1 状态、认领、发布回写）见 `SKILL.md` 的「Pipeline handoff / Task Manifest 契约」一节。URL 模式的时长上限为 150 分钟（>75 分钟保留并标记，不再误杀长访谈）。
+输出记录同时是链式流水线（seek → archive → dub → publish → D1）的 manifest：以 `video_id` 为全局主键，含 `youtube_url`、`language`、`chapters`（含 `start_time` 的对象列表，另保留 `chapter_titles` 纯标题列表）、`needs_split`（>40 分钟为 true，仅为遗留时长标记，不触发分集/合集拆分；拆分只是归档存储，下游用完整本地文件）、`state: "candidate"`、`tags` 与 `chapters` 原样透传 yt-dlp 元数据（无则显式 `[]`，不编造、不截断）、`skill_versions` 版本快照，`score`/`subscores` 为 null 占位由打分后填入。契约与幂等规则（查 D1 状态、认领、发布回写）见 `SKILL.md` 的「Pipeline handoff / Task Manifest 契约」一节。URL 模式的时长上限为 150 分钟（>75 分钟保留并标记，不再误杀长访谈）。
 
 输出格式见 `SKILL.md`：按总分从高到低，每个推荐含英文原题 + 中文意译、作者/频道/时长/发布时间、所属轨道、评分明细、至多 3 条核心洞见、推荐理由（与 Kent Beck / Mike Cohn / Ousterhout / Matt Pocock 的共振或互补点）。YouTube 链接默认给纯文本 URL，方便复制。
 

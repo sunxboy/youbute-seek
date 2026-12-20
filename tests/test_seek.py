@@ -152,16 +152,16 @@ class TestChaptersTagsPassthrough(unittest.TestCase):
         rec = seek.clean(make_item(), "C")
         self.assertEqual(rec["skill_versions"],
                          {"youbute-seek": seek.SKILL_VERSION})
-        self.assertEqual(seek.SKILL_VERSION, "1.2.0")
+        self.assertEqual(seek.SKILL_VERSION, "1.2.1")
         payload = seek.build_payload([rec], [], [], ["C"], 12, False)
         self.assertEqual(payload["skill_versions"],
-                         {"youbute-seek": "1.2.0"})
+                         {"youbute-seek": "1.2.1"})
         # Caller-known sibling versions merge in; ours is not guessed away.
         rec2 = seek.clean(make_item(), "C",
                           skill_versions={"en-video-dub-toutiao": "1.3.8"})
         self.assertEqual(rec2["skill_versions"]["en-video-dub-toutiao"],
                          "1.3.8")
-        self.assertEqual(rec2["skill_versions"]["youbute-seek"], "1.2.0")
+        self.assertEqual(rec2["skill_versions"]["youbute-seek"], "1.2.1")
 
 
 class TestEvolutionLog(unittest.TestCase):
@@ -178,7 +178,7 @@ class TestEvolutionLog(unittest.TestCase):
             self.assertEqual(e1["outcome"], "picked")
             self.assertEqual(e2["metrics"], {"plays_7d": 1200})
             self.assertEqual(e2["skill_versions"],
-                             {"youbute-seek": "1.2.0"})
+                             {"youbute-seek": "1.2.1"})
             lines = log.read_text(encoding="utf-8").strip().splitlines()
             self.assertEqual(len(lines), 2)
             entries = seek.read_evolution_log(log)
